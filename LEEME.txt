@@ -1,8 +1,33 @@
-ACCESIRC 1.6.0: CLIENTE IRC ACCESIBLE PARA NVDA
+ACCESIRC 1.6.2: CLIENTE IRC ACCESIBLE PARA NVDA
 
 AccesIRC es un cliente de IRC para Windows hecho para usarse con lector de pantalla.
 Los mensajes nuevos se leen solos con la voz de NVDA. Todo se maneja con el teclado,
 y el historial se recorre con las flechas como un documento normal.
+
+NOVEDADES DE LA 1.6.2
+- Cuando alguien quiere enviarte un archivo, ya no se abre un diálogo mientras escribes: suena
+  el aviso y respondes cuando quieras con Control+Mayúsculas+A.
+- Lo que escribes a NickServ y a otros servicios ya no se lee en voz alta ni se guarda entero
+  en los registros, para no descubrir tu contraseña. Si la escribiste en una ventana de NickServ
+  con una versión anterior, borra privado_NickServ.log de la carpeta de registros y cámbiala.
+- Los fallos de identificación, de apodo ocupado y los bloqueos se oyen en cualquier ventana.
+- Si el servidor corta la conexión mientras se negocia el cifrado, AccesIRC vuelve a intentarlo.
+- Al enviar un archivo, avisa si el otro programa no confirma que haya llegado entero.
+- Un archivo recibido completo ya no se borra si falla la última confirmación.
+- Las respuestas automáticas con órdenes, como /topic, actúan en el canal que las provocó.
+- Si la configuración está dañada, se conserva una copia y se avisa.
+- Al cerrar la ventana de un canal, ya no vuelve a aparecer sola.
+
+NOVEDADES DE LA 1.6.1
+- Ya no te desconectan en los servidores que envían el PING con su nombre delante.
+- Avisa de más tipos de archivo peligrosos al recibirlos, como los programas de Python
+  (.py y .pyw), las consolas de Windows (.msc) y los complementos de Excel (.xll, .xlam).
+- Si te desconectan, espera cada vez más antes de reconectar (de 15 segundos hasta 5 minutos),
+  y no reconecta si el servidor te ha bloqueado.
+- Al volver a entrar en un canal tras una expulsión, usa la clave del canal si la tiene.
+- La actualización automática solo se instala si GitHub publica la huella del instalador
+  y coincide con la del archivo descargado.
+- Si falla la recepción de un archivo, ya no se puede borrar otro archivo con el mismo nombre.
 
 NOVEDADES DE LA 1.6.0
 - Actualizaciones automáticas. Una vez al día, al abrir AccesIRC, se comprueba si hay una
@@ -26,7 +51,7 @@ NOVEDADES DE LA 1.5.3
 INSTALACIÓN
 
 CON EL INSTALADOR (LO MÁS FÁCIL, NO HACE FALTA PYTHON)
-1. Abre AccesIRC-1.6.0-instalador.exe.
+1. Abre AccesIRC-1.6.2-instalador.exe.
 2. Si Windows muestra "Windows protegió su PC", es porque el programa es nuevo y no está
    firmado. Pulsa "Más información" y después "Ejecutar de todas formas".
 3. Pulsa Siguiente en cada paso. Puedes marcar "Crear un acceso directo en el escritorio".
@@ -37,7 +62,7 @@ tu configuración y tus contraseñas se conservan. Se desinstala desde Configura
 Aplicaciones, como cualquier programa.
 
 VERSIÓN PORTÁTIL (SIN INSTALAR)
-Descomprime entero AccesIRC-1.6.0-portatil.zip donde quieras, por ejemplo en un pendrive,
+Descomprime entero AccesIRC-1.6.2-portatil.zip donde quieras, por ejemplo en un pendrive,
 y abre AccesIRC.exe. El exe solo no funciona sin la carpeta _internal que lo acompaña.
 
 CON PYTHON (PARA QUIEN QUIERA EL CÓDIGO FUENTE)
@@ -111,6 +136,7 @@ Atajos más útiles:
   Ctrl+1 ... Ctrl+9               Va directamente a una ventana.
   Ctrl+J                          Unirse a un canal.
   Ctrl+Mayús+E                    Enviar un archivo.
+  Ctrl+Mayús+A                    Responder cuando te quieren enviar un archivo.
   Ctrl+Mayús+T                    Ver las transferencias de archivos.
   F2                              Silenciar o activar la voz.
   Ctrl+Mayús+V                    Probar la voz.
@@ -118,13 +144,15 @@ Atajos más útiles:
 
 ENVIAR Y RECIBIR ARCHIVOS (DCC)
 
-Recibir: cuando alguien te envía un archivo, suena un aviso y aparece un diálogo con el
-nombre y el tamaño. Elige Aceptar o Rechazar. Se guarda en Descargas\AccesIRC.
+Recibir: cuando alguien te envía un archivo, suena un aviso y la voz dice quién es y
+el nombre del archivo. Pulsa Ctrl+Mayús+A para abrir el diálogo, con el nombre y el tamaño, y
+elige Aceptar o Rechazar. Tienes cinco minutos. Se guarda en Descargas\AccesIRC.
 Al terminar suena otro aviso y se anuncia. Acepta solo archivos de gente de confianza.
 Si el archivo es de un tipo que puede ejecutar programas (.exe, .bat, .lnk, .js, .vbs, .msi...),
 el diálogo lo avisa claramente. Los nombres se limpian de trucos para esconder la extensión,
 y los archivos recibidos llevan la marca de "descargado de internet", así que Windows avisará
-antes de abrirlos. Solo se atiende una petición a la vez y solo las que llegan por privado.
+antes de abrirlos. Se guardan hasta cinco
+peticiones pendientes, una por persona, y solo las que llegan por privado.
 
 Enviar: Ctrl+Mayús+E, o /dcc send apodo, o desde la lista de usuarios con la tecla de
 aplicaciones. Para enviar, la otra persona tiene que poder conectarse a tu ordenador:

@@ -41,7 +41,7 @@ except ImportError:  # fuera de Windows
     winsound = None
 
 NOMBRE_APP = "AccesIRC"
-VERSION = "1.6.0"
+VERSION = "1.6.2"
 DIR_DATOS = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), NOMBRE_APP)
 RUTA_CONFIG = os.path.join(DIR_DATOS, "config.json")
 DIR_REGISTROS = os.path.join(DIR_DATOS, "registros")
@@ -57,12 +57,17 @@ INTERVALO_ACTUALIZACION = 20 * 3600
 MAX_LINEAS = 1500
 # Límite para archivos recibidos cuando el emisor no dice el tamaño.
 MAX_DCC_SIN_TAMANO = 1024 * 1024 * 1024
+# Peticiones de archivo que esperan tu respuesta: cuántas a la vez y durante cuánto tiempo.
+MAX_DCC_PENDIENTES = 5
+CADUCIDAD_DCC = 300
 # Extensiones que pueden ejecutar código al abrirlas.
 EXTENSIONES_PELIGROSAS = {
     ".exe", ".com", ".bat", ".cmd", ".scr", ".pif", ".msi", ".msp", ".lnk", ".url", ".js", ".jse",
     ".vbs", ".vbe", ".wsf", ".wsh", ".ps1", ".psm1", ".hta", ".cpl", ".jar", ".reg", ".dll", ".appx",
     ".msix", ".application", ".iso", ".img", ".vhd", ".vhdx", ".chm", ".inf", ".scf", ".docm", ".xlsm",
-    ".pptm",
+    ".pptm", ".py", ".pyw", ".pyc", ".pyz", ".msc", ".ps1xml", ".psd1", ".psc1", ".vb", ".ws", ".xll",
+    ".xlam", ".ppam", ".dotm", ".appref-ms", ".settingcontent-ms", ".library-ms", ".search-ms",
+    ".searchconnector-ms", ".website", ".gadget", ".cab", ".diagcab", ".mht", ".mhtml", ".msh",
 }
 NOMBRES_RESERVADOS = {"con", "prn", "aux", "nul"} | {"com%d" % i for i in range(10)} | {"lpt%d" % i for i in range(10)}
 
@@ -170,6 +175,7 @@ Intro en la lista de usuarios: abrir conversación privada. Tecla de aplicacione
 Ctrl+O: conectar.  Ctrl+D: desconectar.  Ctrl+J: unirse a un canal.  Ctrl+P: conversación privada.
 Ctrl+W: cerrar la ventana actual.  Ctrl+T: leer el tema del canal.  Ctrl+E: estado de la conexión.
 Ctrl+Mayúsculas+E: enviar un archivo.  Ctrl+Mayúsculas+T: ver las transferencias de archivos.
+Ctrl+Mayúsculas+A: responder cuando alguien quiere enviarte un archivo.
 F2: activar o silenciar la voz.  Ctrl+Mayúsculas+V: probar la voz.
 F3: leer también los mensajes de las demás ventanas.
 F4: anunciar quién entra y sale.  F5: activar o desactivar los sonidos.  F1: esta ayuda.
@@ -270,14 +276,36 @@ def desproteger_clave(texto):
         return ""
 
 
+# Aviso para el usuario si la configuración no se pudo leer, y si hay que evitar pisarla.
+estado_config = {"aviso": "", "no_guardar": False}
+
+
+def _apartar_config_danada():
+    """Conserva la configuración que no se puede leer, en vez de sustituirla por una vacía."""
+    copia = RUTA_CONFIG + datetime.datetime.now().strftime(".danada-%Y%m%d-%H%M%S")
+    registrar_error("No se pudo leer la configuración:\n" + traceback.format_exc())
+    try:
+        os.replace(RUTA_CONFIG, copia)
+        estado_config["aviso"] = ("No se pudo leer tu configuración y AccesIRC empieza con una nueva. "
+                                  "La anterior se ha conservado en:\n" + copia)
+    except OSError:
+        estado_config["no_guardar"] = True
+        estado_config["aviso"] = ("No se pudo leer tu configuración. Para no borrarla, los cambios que hagas "
+                                  "ahora no se guardarán. Cierra AccesIRC y vuelve a abrirlo. Está en:\n" + RUTA_CONFIG)
+
+
 def cargar_config():
     cfg = copy.deepcopy(CONFIG_DEFECTO)
     datos = {}
     try:
         with open(RUTA_CONFIG, encoding="utf-8") as f:
             datos = json.load(f)
-    except (OSError, ValueError):
+        if not isinstance(datos, dict):
+            raise ValueError("la configuración no tiene el formato esperado")
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError):
+        _apartar_config_danada()
     if isinstance(datos, dict):
         cfg.update(datos)
         if "red" not in datos:
@@ -307,6 +335,8 @@ def cargar_config():
 
 
 def guardar_config(cfg):
+    if estado_config["no_guardar"]:
+        return
     copia = copy.deepcopy(cfg)
     copia["clave"] = proteger_clave(copia.get("clave", ""))
     for red in copia["redes"].values():
@@ -350,6 +380,19 @@ def parsear(linea):
 
 def es_canal(nombre):
     return bool(nombre) and nombre[0] in "#&+!"
+
+
+def es_servicio(nombre):
+    """True para NickServ, ChanServ, nickserv@services.red...: lo que se les escribe puede llevar contraseñas."""
+    return nombre.split("@", 1)[0].lower().endswith("serv")
+
+
+def ocultar_para_servicio(destino, texto):
+    """Texto que se puede mostrar, decir y registrar: a los servicios, solo la primera palabra."""
+    palabras = texto.split()
+    if es_servicio(destino) and len(palabras) > 1:
+        return palabras[0] + " ..."
+    return texto
 
 
 def dividir_texto(texto, limite=400):
@@ -399,11 +442,17 @@ class CertificadoCambiado(Exception):
         self.huella = huella
 
 
+# El servidor cuelga (por ejemplo, al reiniciarse). No significa que no admita cifrado: se puede reintentar.
+CORTES_TLS = (ssl.SSLEOFError, ssl.SSLZeroReturnError, ssl.SSLSyscallError)
+
+
 def describir_error(e):
     if isinstance(e, CertificadoCambiado):
         return "el certificado del servidor ha cambiado desde que decidiste confiar en él"
     if isinstance(e, ssl.SSLCertVerificationError):
         return "no se pudo comprobar el certificado de seguridad del servidor"
+    if isinstance(e, CORTES_TLS):
+        return "el servidor cortó la conexión"
     if isinstance(e, ssl.SSLError):
         return "el servidor no acepta conexión cifrada en este puerto"
     if isinstance(e, socket.gaierror):
@@ -891,7 +940,10 @@ def descargar_instalador(instalador, progreso, cancelado):
         if instalador["tamano"] and hecho != instalador["tamano"]:
             raise OSError("la descarga está incompleta")
         digest = instalador["digest"]
-        if digest.lower().startswith("sha256:") and digest[7:].lower() != resumen.hexdigest():
+        if not digest.lower().startswith("sha256:"):
+            # Sin huella publicada no se puede comprobar que el archivo sea el auténtico: no se instala.
+            raise OSError("GitHub no indica la huella del instalador y no se puede comprobar")
+        if digest[7:].lower() != resumen.hexdigest():
             raise OSError("el archivo descargado no coincide con el publicado")
         os.replace(temporal, destino)
         return destino
@@ -936,6 +988,7 @@ class Transferencia:
         self.token = None
         self.al_avanzar = None
         self._cuarto = 0
+        self.creado = False         # True cuando esta transferencia ha creado su archivo
 
     def activa(self):
         return self.estado in ("esperando", "en_curso")
@@ -983,6 +1036,7 @@ def _procesar_acks(t, datos):
 def recibir_dcc(sock, f, t):
     """Recibe el archivo por el socket, confirmando cada bloque como exige DCC."""
     sock.settimeout(120)
+    confirmar = True
     while not t.cancelada:
         if t.tamano and t.hecho >= t.tamano:
             break
@@ -997,7 +1051,13 @@ def recibir_dcc(sock, f, t):
                           % tamano_legible(MAX_DCC_SIN_TAMANO))
         f.write(datos)
         t.hecho += len(datos)
-        sock.sendall(struct.pack("!I", t.hecho & 0xFFFFFFFF))
+        if confirmar:
+            try:
+                sock.sendall(struct.pack("!I", t.hecho & 0xFFFFFFFF))
+            except OSError:
+                # El emisor ya no escucha confirmaciones. Lo recibido vale: se sigue leyendo, y si
+                # falta algo lo detectará recv o la comprobación del tamaño.
+                confirmar = False
         t.notificar_avance()
 
 
@@ -1035,6 +1095,9 @@ def enviar_dcc(sock, f, t):
             _procesar_acks(t, datos)
     except (socket.timeout, OSError):
         pass
+    if t.confirmado != objetivo:
+        # Hay programas que no confirman, así que no se da por fallida, pero se avisa.
+        t.detalle = "sin confirmar que haya llegado entero"
 
 
 # ---------------------------------------------------------------------------
@@ -1260,8 +1323,10 @@ class ConexionIRC:
                         tipo_error = "huella"
                     elif isinstance(e, ssl.SSLCertVerificationError):
                         tipo_error = "certificado"
-                    elif isinstance(e, ssl.SSLError):
+                    elif isinstance(e, ssl.SSLError) and not isinstance(e, CORTES_TLS):
                         tipo_error = "ssl"
+                elif isinstance(e, ssl.SSLError) and not isinstance(e, CORTES_TLS):
+                    error = "falló la conexión cifrada"
         finally:
             self._cerrar_socket()
             wx.CallAfter(self.al_estado, self, "desconectado", error, tipo_error)
@@ -1907,11 +1972,15 @@ class Principal(wx.Frame):
         self.names_pendientes = set()
         self.expulsiones = {}
         self.dcc_preguntando = False
+        self.dcc_pendientes = []    # peticiones de archivo sin responder: (momento, apodo, datos)
         self.hosts_usuarios = {}
         self.userhost_pedidos = set()
         self.actualizando = False
         self.mensaje_salida = "AccesIRC"
+        self.canales_cerrando = set()  # canales cerrados a la espera de que el servidor confirme la salida
         self.claves_canal = {}      # canal en minúsculas -> clave, para volver a entrar al reconectar
+        self.reintentos = 0         # reconexiones seguidas sin llegar a entrar, para esperar cada vez más
+        self.bloqueado = ""         # motivo si el servidor te ha bloqueado: entonces no se reconecta
 
         self._crear_menu()
         self._crear_controles()
@@ -1920,11 +1989,16 @@ class Principal(wx.Frame):
         self.cambiar_ventana(0, anunciar=False)
         self.Show()
         self.entrada.SetFocus()
-        wx.CallAfter(self.dialogo_conectar)
+        wx.CallAfter(self._al_iniciar)
         limpiar_actualizaciones_antiguas()
         if (self.cfg["buscar_actualizaciones"]
                 and time.time() - float(self.cfg.get("ultima_comprobacion") or 0) > INTERVALO_ACTUALIZACION):
             wx.CallLater(10000, self.comprobar_actualizaciones, False)
+
+    def _al_iniciar(self):
+        if estado_config["aviso"]:
+            wx.MessageBox(estado_config["aviso"], "Configuración dañada", wx.OK | wx.ICON_WARNING, self)
+        self.dialogo_conectar()
 
     # ----- construcción de la interfaz -----
 
@@ -1940,6 +2014,7 @@ class Principal(wx.Frame):
         self._item(m, "Cerrar la &ventana actual\tCtrl+W", lambda e: self.cerrar_ventana())
         m.AppendSeparator()
         self._item(m, "Enviar un &archivo...\tCtrl+Shift+E", lambda e: self.dcc_enviar())
+        self._item(m, "&Responder a una petición de archivo...\tCtrl+Shift+A", lambda e: self.responder_dcc())
         self._item(m, "Trans&ferencias de archivos\tCtrl+Shift+T", lambda e: self.dialogo_transferencias())
         m.AppendSeparator()
         self._item(m, "Leer el &tema del canal\tCtrl+T", lambda e: self.leer_tema())
@@ -2352,6 +2427,7 @@ class Principal(wx.Frame):
             self.cfg.update(valores)
             self.cfg["redes"][valores["red"]] = {k: valores[k] for k in CAMPOS_RED}
             guardar_config(self.cfg)
+            self.reintentos = 0
             self.conectar()
         dlg.Destroy()
 
@@ -2393,8 +2469,8 @@ class Principal(wx.Frame):
             self.ejecutar_orden("query " + dlg.GetValue().strip())
         dlg.Destroy()
 
-    def leer_tema(self):
-        v = self.ventana_actual
+    def leer_tema(self, ventana=None):
+        v = ventana or self.ventana_actual
         if v.tipo != "canal":
             self.hablar("Esto no es un canal", True)
         else:
@@ -2416,15 +2492,21 @@ class Principal(wx.Frame):
             texto += " %d transferencias en curso." % len(activas)
         self.hablar(texto, True)
 
-    def cerrar_ventana(self):
-        v = self.ventana_actual
+    def cerrar_ventana(self, ventana=None):
+        actual = self.ventana_actual
+        v = ventana or actual
         if v.tipo == "servidor":
             self.hablar("La ventana del servidor no se puede cerrar", True)
             return
         if v.tipo == "canal" and v.unido and self.conectado():
+            self.canales_cerrando.add(v.nombre.lower())
             self.conexion.enviar("PART " + v.nombre)
         i = self.ventanas.index(v)
         self.ventanas.remove(v)
+        if v is not actual:
+            self.actual = self.ventanas.index(actual)
+            self._refrescar_lista()
+            return
         self.actual = 0
         self.cambiar_ventana(max(0, i - 1))
 
@@ -2438,6 +2520,7 @@ class Principal(wx.Frame):
             self.conexion.cerrar("Cambiando de servidor")
             self.conexion = None
         c = self.cfg
+        self.bloqueado = ""
         if self.servidor_previo and self.servidor_previo != c["servidor"].lower():
             self.ventanas = [self.ventanas[0]]
             self.actual = 0
@@ -2453,6 +2536,8 @@ class Principal(wx.Frame):
         self.cierre_voluntario = False
         self.intentos_apodo = 0
         self.names_pendientes = set()
+        self.canales_cerrando = set()
+        self.dcc_pendientes = []
         self.hosts_usuarios = {}
         self.userhost_pedidos = set()
         servidor = self.ventanas[0]
@@ -2513,6 +2598,8 @@ class Principal(wx.Frame):
             self.enviar("USER %s 0 * :%s" % (usuario, c["nombre_real"] or self.apodo))
             return
         # desconectado
+        self.canales_cerrando = set()
+        self.dcc_pendientes = []
         self.conexion = None
         self.registrado = False
         for v in self.ventanas:
@@ -2537,8 +2624,16 @@ class Principal(wx.Frame):
         elif tipo == "ssl":
             self.hablar("Revisa el servidor y el puerto, o desmarca la conexión cifrada.")
         elif not self.cierre_voluntario and c["reconectar"]:
-            self.hablar("Reconectando en 15 segundos. Control D para cancelar.")
-            self.temporizador = wx.CallLater(15000, self.conectar)
+            if self.bloqueado:
+                self.hablar("El servidor te ha bloqueado, así que no se reconecta automáticamente.")
+            else:
+                # 15 s, 30 s, 1 min, 2 min... hasta 5 min, para no insistir si el servidor te rechaza.
+                espera = min(15 * 2 ** self.reintentos, 300)
+                self.reintentos += 1
+                cuando = "%d segundos" % espera if espera < 60 else (
+                    "1 minuto" if espera < 120 else "%d minutos" % (espera // 60))
+                self.hablar("Reconectando en %s. Control D para cancelar." % cuando)
+                self.temporizador = wx.CallLater(espera * 1000, self.conectar)
 
     def _preguntar_certificado(self, info, tipo):
         info = info or {"mensaje": "desconocido", "motivo": "", "huella": None, "detalles": ""}
@@ -2606,8 +2701,18 @@ class Principal(wx.Frame):
                 and nick.lower() in self.ignorados()):
             return
 
+        if orden in ("PRIVMSG", "NOTICE", "353") and len(p) >= 2:
+            destino = p[-2] if orden == "353" else p[0]
+            if destino.lower() in self.canales_cerrando:
+                # Has cerrado la ventana de ese canal: lo que aún llegue no debe volver a abrirla.
+                return
+        elif (orden in ("PART", "JOIN") and yo and p) or (
+                orden == "KICK" and len(p) >= 2 and p[1].lower() == self.apodo.lower()):
+            self.canales_cerrando.discard(p[0].lower())
+
         if orden == "001":
             self.registrado = True
+            self.reintentos = 0
             self.apodo = p[0]
             self.agregar(servidor, ultimo, hablar=False)
             self.sonar("conectar")
@@ -2658,10 +2763,10 @@ class Principal(wx.Frame):
                               "no permitidos" if orden == "432" else "está ocupado")
                     texto = ("No se puede entrar: el apodo %s %s. Pulsa Control O y elige otro apodo."
                              % (self.apodo, motivo))
-                    self.agregar(servidor, texto)
+                    self._aviso_servidor(texto)
                     self.desconectar("Apodo no disponible")
                     return
-                self.agregar(servidor, "El apodo %s no está disponible. Probando con %s." % (self.apodo, nuevo))
+                self._aviso_servidor("El apodo %s no está disponible. Probando con %s." % (self.apodo, nuevo))
                 self.apodo = nuevo
                 self.enviar("NICK " + nuevo)
             else:
@@ -2673,7 +2778,7 @@ class Principal(wx.Frame):
                 self.enviar("AUTHENTICATE PLAIN")
             elif sub == "NAK":
                 self.enviar("CAP END")
-                self.agregar(servidor, "Este servidor no admite SASL. Elige otro método de identificación.")
+                self._aviso_servidor("Este servidor no admite SASL. Elige otro método de identificación.")
             elif sub == "ACK":
                 self.enviar("CAP END")
 
@@ -2691,7 +2796,7 @@ class Principal(wx.Frame):
 
         elif orden in ("902", "904", "905", "906", "908"):
             self.enviar("CAP END")
-            self.agregar(servidor, "No se pudo identificar el apodo: " + ultimo)
+            self._aviso_servidor("No se pudo identificar el apodo: " + ultimo)
 
         elif orden == "PRIVMSG" and len(p) >= 2:
             self._privmsg(nick, yo, p[0], p[-1])
@@ -2768,7 +2873,8 @@ class Principal(wx.Frame):
                     self.expulsiones[p[0].lower()] = recientes
                     if len(recientes) <= 3:
                         texto += " Volviendo a entrar en 3 segundos."
-                        wx.CallLater(3000, self.enviar, "JOIN " + p[0])
+                        clave = self.claves_canal.get(p[0].lower(), "")
+                        wx.CallLater(3000, self.enviar, "JOIN %s %s" % (p[0], clave) if clave else "JOIN " + p[0])
                     else:
                         texto += " Te han expulsado varias veces seguidas: no se vuelve a entrar automáticamente."
                 self.agregar(v, texto, "resalte", evento="expulsion")
@@ -2832,11 +2938,25 @@ class Principal(wx.Frame):
         elif orden == "306":
             self.agregar(self.ventana_actual, "Ahora estás ausente.")
 
+        elif orden == "PING":
+            # PING con prefijo o etiquetas (":servidor PING :123"), que el hilo de red no contesta.
+            self.enviar("PONG :" + (p[-1] if p else self.cfg["servidor"]))
+
         elif orden in ("333", "329", "PONG"):
             pass
 
         elif orden == "ERROR":
-            self.agregar(servidor, "El servidor dice: " + ultimo)
+            if self.cierre_voluntario:
+                self.agregar(servidor, "El servidor dice: " + ultimo, hablar=False)
+            else:
+                self._aviso_servidor("El servidor dice: " + ultimo)
+            if re.search(r"(?i)\b(banned|[kgzd]-?lined?|akill|you are not welcome)\b", ultimo):
+                self.bloqueado = ultimo
+
+        elif orden == "465":
+            # ERR_YOUREBANNEDCREEP: estás vetado en este servidor.
+            self.bloqueado = ultimo or "vetado"
+            self._aviso_servidor("El servidor te ha bloqueado: " + ultimo)
 
         elif orden == "311" and len(p) >= 6:
             self.agregar(self.ventana_actual, "%s es %s@%s (%s)" % (p[1], p[2], p[3], ultimo))
@@ -2866,7 +2986,7 @@ class Principal(wx.Frame):
 
         def pedir():
             self.names_pendientes.discard(clave)
-            if self.conectado():
+            if self.conectado() and self.obtener_ventana(canal, "canal", crear=False):
                 self.enviar("NAMES " + canal)
         wx.CallLater(2000, pedir)
 
@@ -2944,6 +3064,8 @@ class Principal(wx.Frame):
             return
         self.avisados_ausencia.add(nick.lower())
         motivo = (": " + self.ausente) if self.ausente else "."
+        if motivo[-1] not in ".!?…":
+            motivo += "."
         self.enviar("NOTICE %s :Ahora mismo estoy ausente%s Te leeré en cuanto vuelva." % (nick, motivo))
 
     def _reglas(self):
@@ -2972,7 +3094,7 @@ class Principal(wx.Frame):
         if texto.lower().startswith("/me "):
             self.decir_en_ventana(v, texto[4:], accion=True)
         elif texto.startswith("/"):
-            self.ejecutar_orden(texto[1:])
+            self.ejecutar_orden(texto[1:], v)
         else:
             self.decir_en_ventana(v, texto)
 
@@ -3087,32 +3209,59 @@ class Principal(wx.Frame):
         wx.CallAfter(self._preguntar_dcc, nick, datos)
 
     def _preguntar_dcc(self, nick, datos):
+        """Anuncia la petición sin abrir ningún diálogo: si apareciera mientras escribes, una letra
+        podría pulsar «Aceptar». Se responde con Ctrl+Mayúsculas+A."""
         nombre = nombre_archivo_limpio(datos["nombre"])
         datos["nombre"] = nombre
-        if self.dcc_preguntando:
-            # Solo un diálogo a la vez: así nadie puede llenarte la pantalla de peticiones.
+        self._caducar_dcc_pendientes()
+        repetida = any(n.lower() == nick.lower() for _, n, _ in self.dcc_pendientes)
+        # Una petición por persona: la nueva sustituye a la anterior, sin volver a sonar.
+        self.dcc_pendientes = [p for p in self.dcc_pendientes if p[1].lower() != nick.lower()]
+        if len(self.dcc_pendientes) >= MAX_DCC_PENDIENTES:
             self.agregar(self.ventanas[0], "Rechazado automáticamente el archivo %s de %s: ya tenías "
-                         "otra petición pendiente. Si lo querías, pídele que te lo vuelva a enviar." % (nombre, nick),
-                         hablar=False)
+                         "otras peticiones pendientes. Si lo querías, pídele que te lo vuelva a enviar."
+                         % (nombre, nick), hablar=False)
             return
+        self.dcc_pendientes.append((time.time(), nick, datos))
+        texto = "%s quiere enviarte el archivo %s. Pulsa Control Mayúsculas A para responder." % (nick, nombre)
+        self.agregar(self.ventanas[0], texto, hablar=False)
+        if repetida:
+            return
+        self.sonar("dcc")
+        self.hablar(texto)
+        if not self.IsActive():
+            self.RequestUserAttention()
+
+    def _caducar_dcc_pendientes(self):
+        limite = time.time() - CADUCIDAD_DCC
+        self.dcc_pendientes = [p for p in self.dcc_pendientes if p[0] >= limite]
+
+    def responder_dcc(self):
+        """Abre el diálogo de la petición de archivo más antigua."""
+        if self.dcc_preguntando:
+            return
+        self._caducar_dcc_pendientes()
+        if not self.dcc_pendientes:
+            self.hablar("No hay peticiones de archivo pendientes", True)
+            return
+        _, nick, datos = self.dcc_pendientes.pop(0)
         self.dcc_preguntando = True
         try:
             acepta = self._dialogo_dcc(nick, datos)
         finally:
             self.dcc_preguntando = False
-        if not acepta:
-            self.agregar(self.ventanas[0], "Has rechazado el archivo %s de %s." % (nombre, nick), hablar=False)
-            return
-        self._aceptar_dcc(nick, datos)
+        if acepta:
+            self._aceptar_dcc(nick, datos)
+        else:
+            self.agregar(self.ventanas[0], "Has rechazado el archivo %s de %s." % (datos["nombre"], nick),
+                         hablar=False)
+        if self.dcc_pendientes:
+            self.hablar("Peticiones de archivo pendientes: %d" % len(self.dcc_pendientes))
 
     def _dialogo_dcc(self, nick, datos):
-        self.sonar("dcc")
         nombre = datos["nombre"]
         tamano = tamano_legible(datos["tamano"]) if datos["tamano"] else "tamaño desconocido"
         carpeta = self.carpeta_descargas()
-        if not self.IsActive():
-            self.hablar("%s quiere enviarte un archivo. Vuelve a AccesIRC para aceptarlo o rechazarlo." % nick)
-            self.RequestUserAttention()
         aviso = ""
         if es_peligroso(nombre):
             aviso = ("¡CUIDADO! Es un archivo de tipo %s, que puede ejecutar programas en tu ordenador. "
@@ -3254,6 +3403,7 @@ class Principal(wx.Frame):
                 for _ in range(20):
                     try:
                         f = open(t.ruta, "xb")
+                        t.creado = True
                         break
                     except FileExistsError:
                         t.ruta = ruta_libre(os.path.dirname(t.ruta), t.nombre)
@@ -3291,7 +3441,9 @@ class Principal(wx.Frame):
                     sock.close()
                 except OSError:
                     pass
-        if t.tipo == "recibir" and t.estado != "completada":
+        # Solo se borra el archivo si lo creó esta transferencia: si falló antes de crearlo,
+        # en esa ruta puede estar otro archivo recibido con el mismo nombre.
+        if t.tipo == "recibir" and t.estado != "completada" and t.creado:
             try:
                 if os.path.exists(t.ruta):
                     os.remove(t.ruta)
@@ -3308,6 +3460,9 @@ class Principal(wx.Frame):
                     texto += " Atención: es un archivo que puede ejecutar programas; ábrelo solo si confías en quien lo envía."
             else:
                 texto = "Archivo enviado: %s, a %s." % (t.nombre, t.apodo)
+                if t.detalle:
+                    texto += (" Atención: su programa no ha confirmado que llegara entero. "
+                              "Pregúntale si lo ha recibido bien.")
             self.sonar("dcc_fin")
         else:
             texto = "Transferencia " + t.descripcion()
@@ -3383,6 +3538,11 @@ class Principal(wx.Frame):
         else:
             self.decir_en_ventana(self.ventana_actual, texto[1:] if texto.startswith("//") else texto)
 
+    def _aviso_servidor(self, texto):
+        """Aviso importante: se escribe en la ventana del servidor y se dice siempre, estés donde estés."""
+        self.agregar(self.ventanas[0], texto, hablar=False)
+        self.hablar(texto)
+
     def _aviso(self, texto):
         self.agregar(self.ventana_actual, texto)
 
@@ -3397,19 +3557,21 @@ class Principal(wx.Frame):
             self._aviso("No estás en el canal. Escribe /join %s para entrar." % v.nombre)
             return
         for trozo in dividir_texto(texto):
+            visible = ocultar_para_servicio(v.nombre, trozo)
             if accion:
                 self.enviar("PRIVMSG %s :\x01ACTION %s\x01" % (v.nombre, trozo))
-                self.agregar(v, "* %s %s" % (self.apodo, trozo), "propio",
-                             voz="%s %s" % (self.apodo, trozo))
+                self.agregar(v, "* %s %s" % (self.apodo, visible), "propio",
+                             voz="%s %s" % (self.apodo, visible))
             else:
                 self.enviar("PRIVMSG %s :%s" % (v.nombre, trozo))
-                self.agregar(v, "%s: %s" % (self.apodo, trozo), "propio", voz="Has dicho: " + trozo)
+                self.agregar(v, "%s: %s" % (self.apodo, visible), "propio", voz="Has dicho: " + visible)
 
-    def ejecutar_orden(self, linea):
+    def ejecutar_orden(self, linea, ventana=None):
+        """ventana: dónde actúa la orden; si no se indica, en la ventana actual."""
         orden, _, resto = linea.partition(" ")
         orden = orden.lower()
         resto = resto.strip()
-        v = self.ventana_actual
+        v = ventana or self.ventana_actual
 
         locales = {"clear", "cls", "close", "cerrar", "help", "ayuda", "server", "connect", "me", "query", "q",
                    "dcc", "ignore", "unignore"}
@@ -3445,12 +3607,11 @@ class Principal(wx.Frame):
             destino, _, texto = resto.partition(" ")
             if not destino or not texto:
                 self._aviso("Uso: /msg apodo texto")
-            elif es_canal(destino) or destino.lower().endswith("serv"):
+            elif es_canal(destino) or es_servicio(destino):
                 for trozo in dividir_texto(texto):
                     self.enviar("PRIVMSG %s :%s" % (destino, trozo))
-                if destino.lower().endswith("serv"):
-                    texto = texto.split()[0] + " ..."  # no mostrar contraseñas
-                self._aviso("Enviado a %s: %s" % (destino, texto))
+                # no mostrar contraseñas
+                self._aviso("Enviado a %s: %s" % (destino, ocultar_para_servicio(destino, texto)))
             else:
                 self.decir_en_ventana(self.obtener_ventana(destino, "privado"), texto)
         elif orden in ("query", "q"):
@@ -3474,7 +3635,7 @@ class Principal(wx.Frame):
             elif resto:
                 self.enviar("TOPIC %s :%s" % (v.nombre, resto))
             else:
-                self.leer_tema()
+                self.leer_tema(v)
         elif orden in ("whois", "wi"):
             if resto:
                 self.enviar("WHOIS " + resto.split()[0])
@@ -3491,7 +3652,8 @@ class Principal(wx.Frame):
             destino, _, texto = resto.partition(" ")
             if destino and texto:
                 self.enviar("NOTICE %s :%s" % (destino, texto))
-                self.agregar(v, "Aviso enviado a %s: %s" % (destino, texto), "propio")
+                self.agregar(v, "Aviso enviado a %s: %s" % (
+                    destino, ocultar_para_servicio(destino, texto)), "propio")
         elif orden == "dcc":
             partes = resto.split(None, 2)
             if not partes:
@@ -3526,7 +3688,7 @@ class Principal(wx.Frame):
             self._mostrar_historial()
             self.hablar("Historial borrado", True)
         elif orden in ("close", "cerrar"):
-            self.cerrar_ventana()
+            self.cerrar_ventana(v)
         elif orden in ("help", "ayuda"):
             self.mostrar_ayuda()
         elif orden in ("server", "connect"):
